@@ -145,7 +145,10 @@
 				clearWakeTimer();
 				buffer += value;
 
-				const frames = buffer.split('\n\n');
+				// SSE frames are separated by a blank line. sse-starlette (agent-side)
+				// emits CRLF (`\r\n\r\n`); other servers may emit LF (`\n\n`) or mixed.
+				// Split defensively so we accept every spec-conformant variant.
+				const frames = buffer.split(/\r?\n\r?\n/);
 				buffer = frames.pop() ?? '';
 
 				for (const frame of frames) {
