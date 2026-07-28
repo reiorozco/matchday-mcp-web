@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
 	import MarkdownContent from './MarkdownContent.svelte';
+	import Timestamp from './Timestamp.svelte';
 
 	const AGENT_URL = 'https://matchday-agent.fly.dev';
 	const SESSION_KEY = 'matchday-session';
@@ -34,6 +35,7 @@
 		text: string;
 		toolCalls: ToolCall[];
 		status: 'streaming' | 'done' | 'error';
+		createdAt: number;
 		error?: { code: string; message: string };
 	};
 
@@ -89,19 +91,22 @@
 		const text = prompt.trim();
 		if (!text || streaming || !sessionId) return;
 
+		const now = Date.now();
 		const userTurn: Turn = {
 			id: crypto.randomUUID(),
 			role: 'user',
 			text,
 			toolCalls: [],
-			status: 'done'
+			status: 'done',
+			createdAt: now
 		};
 		const agentTurn: Turn = {
 			id: crypto.randomUUID(),
 			role: 'agent',
 			text: '',
 			toolCalls: [],
-			status: 'streaming'
+			status: 'streaming',
+			createdAt: now
 		};
 		turns = [...turns, userTurn, agentTurn];
 		input = '';
@@ -306,10 +311,15 @@
 				{#each turns as turn (turn.id)}
 					{#if turn.role === 'user'}
 						<li class="flex justify-end">
-							<div
-								class="max-w-[85%] rounded-2xl rounded-br-md bg-primary px-4 py-2.5 text-sm leading-relaxed text-white"
-							>
-								{turn.text}
+							<div class="flex max-w-[85%] flex-col items-end">
+								<div
+									class="rounded-2xl rounded-br-md bg-primary px-4 py-2.5 text-sm leading-relaxed text-white"
+								>
+									{turn.text}
+								</div>
+								<div class="mt-1 pr-1">
+									<Timestamp createdAt={turn.createdAt} />
+								</div>
 							</div>
 						</li>
 					{:else}
@@ -393,6 +403,12 @@
 											></span>
 										</span>
 										<span>Thinking…</span>
+									</div>
+								{/if}
+
+								{#if turn.status !== 'streaming' && (turn.text || turn.error)}
+									<div class="pl-1">
+										<Timestamp createdAt={turn.createdAt} />
 									</div>
 								{/if}
 							</div>
