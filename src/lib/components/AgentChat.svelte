@@ -5,11 +5,18 @@
 	const SESSION_KEY = 'matchday-session';
 	const WAKE_DELAY_MS = 5000;
 
-	const SAMPLE_PROMPTS = [
-		'¿Cómo llega Real Madrid al clásico?',
-		'¿Cuál liga está más disputada este año?',
-		'Compará Real Madrid vs Barcelona',
-		'¿Quién lidera el Golden Boot en Premier League?'
+	type SamplePrompt = { text: string; lang: 'en' | 'es' };
+
+	const SAMPLE_PROMPTS: SamplePrompt[] = [
+		{ text: 'How is Real Madrid arriving to el Clásico against Barcelona?', lang: 'en' },
+		{ text: 'Which of the top 5 European leagues is most contested right now?', lang: 'en' },
+		{ text: 'Compare Real Madrid vs Barcelona this season', lang: 'en' },
+		{
+			text: "What's coming up for Manchester City in their next Premier League match?",
+			lang: 'en'
+		},
+		{ text: 'LaLiga weekend summary', lang: 'en' },
+		{ text: 'Compará Real Madrid vs Barcelona — try it in Spanish', lang: 'es' }
 	];
 
 	type ToolCall = {
@@ -265,22 +272,30 @@
 				<div class="max-w-md">
 					<h3 class="font-display text-2xl">Talk to the agent.</h3>
 					<p class="mt-2 text-sm leading-relaxed text-muted">
-						It plans, calls MCP tools + Wikipedia RAG, and streams the answer back — in Spanish or
-						English. Try one of these to see it work.
+						It plans, calls MCP tools + Wikipedia RAG, and streams the answer back. English by
+						default; mirrors the language you write in. Try one of these:
 					</p>
 				</div>
 				<div class="grid w-full max-w-xl gap-2 sm:grid-cols-2">
-					{#each SAMPLE_PROMPTS as p (p)}
+					{#each SAMPLE_PROMPTS as p (p.text)}
 						<button
 							type="button"
-							onclick={() => send(p)}
+							onclick={() => send(p.text)}
 							class="group flex items-center justify-between gap-3 rounded-xl border border-border bg-surface px-4 py-3 text-left text-sm leading-snug text-ink transition-colors hover:border-primary/40 hover:bg-primary-soft focus-visible:border-primary/60"
 						>
-							<span>{p}</span>
-							<span
-								class="text-primary-strong opacity-0 transition-opacity group-hover:opacity-100"
-								aria-hidden="true">→</span
-							>
+							<span class="min-w-0">{p.text}</span>
+							<span class="flex shrink-0 items-center gap-2">
+								{#if p.lang === 'es'}
+									<span
+										class="rounded bg-primary/10 px-1.5 py-0.5 font-mono text-[10px] font-semibold uppercase tracking-wider text-primary-strong"
+										aria-label="Spanish sample">ES</span
+									>
+								{/if}
+								<span
+									class="text-primary-strong opacity-0 transition-opacity group-hover:opacity-100"
+									aria-hidden="true">→</span
+								>
+							</span>
 						</button>
 					{/each}
 				</div>
