@@ -48,6 +48,55 @@
 	let feedEl: HTMLDivElement | undefined;
 	let composerEl: HTMLTextAreaElement | undefined;
 
+	// Copy-to-clipboard feedback state. Only one bubble shows "Copied" at a
+	// time — clicking a different one resets. Auto-clears after 1.5s.
+	let copiedTurnId = $state<string | null>(null);
+	let copyTimer: ReturnType<typeof setTimeout> | null = null;
+
+	function copy(turnId: string) {
+		// Grab plain text from the RENDERED bubble (not the markdown source) —
+		// what the user visually sees is what they expect on paste. innerText
+		// respects block-level newlines; textContent is a graceful fallback.
+		const container = document.querySelector<HTMLElement>(`[data-turn-id="${turnId}"]`);
+		const plainText = (container?.innerText ?? container?.textContent ?? '').trim();
+		if (!plainText) return;
+
+		const flash = () => {
+			copiedTurnId = turnId;
+			if (copyTimer) clearTimeout(copyTimer);
+			copyTimer = setTimeout(() => {
+				copiedTurnId = null;
+			}, 1500);
+		};
+
+		if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+			navigator.clipboard.writeText(plainText).then(flash).catch(() => {
+				// Secure-context requirement not met — try the legacy path.
+				legacyCopy(plainText, flash);
+			});
+		} else {
+			legacyCopy(plainText, flash);
+		}
+	}
+
+	function legacyCopy(text: string, flash: () => void) {
+		try {
+			const ta = document.createElement('textarea');
+			ta.value = text;
+			ta.style.position = 'fixed';
+			ta.style.top = '-1000px';
+			ta.style.opacity = '0';
+			document.body.appendChild(ta);
+			ta.focus();
+			ta.select();
+			document.execCommand('copy');
+			document.body.removeChild(ta);
+			flash();
+		} catch {
+			// Silent — no way to copy in this environment.
+		}
+	}
+
 	const lastCompletedTurn = $derived(
 		turns
 			.filter((t) => t.role === 'agent' && (t.status === 'done' || t.status === 'error'))
@@ -323,7 +372,7 @@
 							</div>
 						</li>
 					{:else}
-						<li class="flex justify-start">
+						<li class="group/agent flex justify-start">
 							<div class="w-full max-w-[92%] space-y-3">
 								{#if turn.toolCalls.length > 0}
 									<ul class="flex flex-wrap gap-1.5" aria-label="Tool calls">
@@ -375,6 +424,7 @@
 									</div>
 								{:else if turn.text}
 									<div
+										data-turn-id={turn.id}
 										class="rounded-2xl rounded-bl-md border border-border bg-surface px-4 py-3 text-sm leading-relaxed text-ink {turn.status ===
 										'streaming'
 											? 'whitespace-pre-wrap'
@@ -407,8 +457,62 @@
 								{/if}
 
 								{#if turn.status !== 'streaming' && (turn.text || turn.error)}
-									<div class="pl-1">
+									<div class="flex items-center gap-2 pl-1">
 										<Timestamp createdAt={turn.createdAt} />
+										{#if turn.status === 'done' && turn.text}
+											<button
+												type="button"
+												onclick={() => copy(turn.id)}
+												aria-label={copiedTurnId === turn.id
+													? 'Copied to clipboard'
+													: 'Copy message'}
+												title={copiedTurnId === turn.id ? 'Copied' : 'Copy'}
+												class="inline-flex h-6 w-6 items-center justify-center rounded-md border border-transparent text-muted transition-all hover:border-border hover:bg-surface hover:text-ink md:opacity-0 md:group-hover/agent:opacity-100 md:group-focus-within/agent:opacity-100 {copiedTurnId ===
+												turn.id
+													? 'text-win md:!opacity-100'
+													: ''}"
+											>
+												{#if copiedTurnId === turn.id}
+													<svg
+														viewBox="0 0 20 20"
+														fill="none"
+														class="h-3.5 w-3.5"
+														aria-hidden="true"
+													>
+														<path
+															d="M5 10.5l3.5 3.5L15 7"
+															stroke="currentColor"
+															stroke-width="2"
+															stroke-linecap="round"
+															stroke-linejoin="round"
+														/>
+													</svg>
+												{:else}
+													<svg
+														viewBox="0 0 20 20"
+														fill="none"
+														class="h-3.5 w-3.5"
+														aria-hidden="true"
+													>
+														<rect
+															x="7"
+															y="3"
+															width="10"
+															height="12"
+															rx="2"
+															stroke="currentColor"
+															stroke-width="1.5"
+														/>
+														<path
+															d="M13 15.5v-.25A1.25 1.25 0 0 0 11.75 14H5.5A1.5 1.5 0 0 1 4 12.5v-7A1.5 1.5 0 0 1 5.5 4H6"
+															stroke="currentColor"
+															stroke-width="1.5"
+															stroke-linecap="round"
+														/>
+													</svg>
+												{/if}
+											</button>
+										{/if}
 									</div>
 								{/if}
 							</div>
