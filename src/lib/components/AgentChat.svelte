@@ -7,6 +7,15 @@
 	const SESSION_KEY = 'matchday-session';
 	const WAKE_DELAY_MS = 5000;
 
+	// Defensive session-rotation config. Backend fix at matchday-agent@9f379de
+	// (Fly image v8) auto-repairs orphan tool_calls, so this path should be cold.
+	// Kept as belt-and-suspenders in case the repair itself fails.
+	const CHAT_HISTORY_ROTATE_THRESHOLD = 2;
+	const RESET_NOTICE_TEXT =
+		'Conversation reset after repeated errors. Starting a fresh session.';
+	const NOTICE_DISMISS_MS = 8000;
+	const RETRY_DELAY_MS = 100;
+
 	type SamplePrompt = { text: string; lang: 'en' | 'es' };
 
 	const SAMPLE_PROMPTS: SamplePrompt[] = [
@@ -52,6 +61,46 @@
 	// time — clicking a different one resets. Auto-clears after 1.5s.
 	let copiedTurnId = $state<string | null>(null);
 	let copyTimer: ReturnType<typeof setTimeout> | null = null;
+
+	// Defensive session rotation. Tracks CONSECUTIVE INVALID_CHAT_HISTORY errors
+	// across sends. Any successful frame (token / tool_call / tool_result / final)
+	// zeros the counter — one bit of forward progress means the backend recovered.
+	// At threshold N, we assume the checkpoint is unrecoverable and swap in a
+	// fresh session UUID rather than looping the user through more error banners.
+	let invalidHistoryCount = $state(0);
+	let resetNotice = $state<string | null>(null);
+	let noticeTimer: ReturnType<typeof setTimeout> | null = null;
+	// Non-reactive signal: the finally block sets this before firing the auto-
+	// retry so the retried send() knows NOT to clear the notice it just set.
+	let pendingAutoRetry = false;
+
+	function isInvalidChatHistory(code: string, message: string): boolean {
+		// LangChain surfaces orphan-tool_calls failures under a few shapes depending
+		// on the provider: LangGraph's own INVALID_CHAT_HISTORY, Groq/OpenAI's
+		// tool_use_failed, and the raw "AIMessages with 'tool_calls' that do not
+		// have a corresponding ToolMessage" text. All share the substring
+		// "tool_calls" paired with either "tool_use" or "invalid_chat_history".
+		// Matching on that pair avoids false positives from unrelated errors that
+		// happen to mention tool_calls (e.g. rate limits with tool-call context).
+		const haystack = `${code} ${message}`.toLowerCase();
+		return (
+			haystack.includes('tool_calls') &&
+			(haystack.includes('tool_use') || haystack.includes('invalid_chat_history'))
+		);
+	}
+
+	function rotateSession(reason: string) {
+		const fresh = crypto.randomUUID().toLowerCase();
+		localStorage.setItem(SESSION_KEY, fresh);
+		sessionId = fresh;
+		turns = [];
+		invalidHistoryCount = 0;
+		resetNotice = reason;
+		if (noticeTimer) clearTimeout(noticeTimer);
+		noticeTimer = setTimeout(() => {
+			resetNotice = null;
+		}, NOTICE_DISMISS_MS);
+	}
 
 	function copy(turnId: string) {
 		// Grab plain text from the RENDERED bubble (not the markdown source) —
@@ -128,17 +177,38 @@
 
 	function newConversation() {
 		if (streaming) return;
-		const fresh = crypto.randomUUID();
+		const fresh = crypto.randomUUID().toLowerCase();
 		localStorage.setItem(SESSION_KEY, fresh);
 		sessionId = fresh;
 		turns = [];
 		input = '';
+		// User-driven fresh start supersedes any defensive rotation notice.
+		invalidHistoryCount = 0;
+		if (noticeTimer) clearTimeout(noticeTimer);
+		resetNotice = null;
 		composerEl?.focus();
 	}
 
 	async function send(prompt: string) {
 		const text = prompt.trim();
 		if (!text || streaming || !sessionId) return;
+
+		// Fresh submission — the prior reset notice (if any) has served its
+		// purpose. Let it dismiss immediately so the new stream isn't crowded.
+		// EXCEPTION: if this send() IS the auto-retry that rotateSession just
+		// scheduled, keep the notice visible — it's the explanation the user
+		// needs for why the conversation looks brand-new.
+		if (resetNotice && !pendingAutoRetry) {
+			if (noticeTimer) clearTimeout(noticeTimer);
+			resetNotice = null;
+		}
+		pendingAutoRetry = false;
+
+		// Local to this invocation: set to true when the error branch decides
+		// the counter has crossed the rotation threshold. The finally block
+		// reads it to fire the rotate + auto-retry AFTER the current stream
+		// has drained (avoids racing the reader loop).
+		let shouldAutoRotate = false;
 
 		const now = Date.now();
 		const userTurn: Turn = {
@@ -225,6 +295,18 @@
 						continue;
 					}
 
+					// Any forward progress zeros the chat-history counter — the
+					// backend clearly recovered, so a later error should start counting
+					// from 1 again, not stack onto a prior stream's failures.
+					if (
+						eventLine === 'token' ||
+						eventLine === 'tool_call' ||
+						eventLine === 'tool_result' ||
+						eventLine === 'final'
+					) {
+						invalidHistoryCount = 0;
+					}
+
 					if (eventLine === 'token') {
 						patchAgent((t) => {
 							t.text += data.text;
@@ -249,23 +331,51 @@
 							t.status = 'done';
 						});
 					} else if (eventLine === 'error') {
-						patchAgent((t) => {
-							t.status = 'error';
-							t.error = {
-								code: data.code ?? 'AgentError',
-								message: data.message ?? 'The agent returned an error.'
-							};
-						});
+						const errCode = data.code ?? 'AgentError';
+						const errMessage = data.message ?? 'The agent returned an error.';
+
+						if (isInvalidChatHistory(errCode, errMessage)) {
+							invalidHistoryCount += 1;
+							if (invalidHistoryCount >= CHAT_HISTORY_ROTATE_THRESHOLD) {
+								// Skip the error patch entirely — the failed bubble stays in
+								// its "Thinking…" state briefly, then rotateSession clears
+								// the whole conversation before the user has time to parse
+								// a scary error banner. Feels like a clean reset.
+								shouldAutoRotate = true;
+							} else {
+								patchAgent((t) => {
+									t.status = 'error';
+									t.error = { code: errCode, message: errMessage };
+								});
+							}
+						} else {
+							// Unrelated error kind — treat as a fresh problem, reset the
+							// chat-history counter so it can't cross the threshold by
+							// accident later.
+							invalidHistoryCount = 0;
+							patchAgent((t) => {
+								t.status = 'error';
+								t.error = { code: errCode, message: errMessage };
+							});
+						}
 					}
 					scrollFeed();
 				}
 			}
 
 			// Stream closed without a final event — mark done if still streaming.
-			patchAgent((t) => {
-				if (t.status === 'streaming') t.status = 'done';
-			});
+			// Skip when auto-rotating: we're about to wipe the whole conversation,
+			// so promoting the failed bubble to a fake "done" would just flash.
+			if (!shouldAutoRotate) {
+				patchAgent((t) => {
+					if (t.status === 'streaming') t.status = 'done';
+				});
+			}
 		} catch (err) {
+			// Network-layer failure is unrelated to orphan tool_calls — reset
+			// the chat-history counter so a fresh problem doesn't consume the
+			// budget for the defensive rotation.
+			invalidHistoryCount = 0;
 			const message =
 				err instanceof Error ? err.message : 'Connection lost. Check your network and retry.';
 			patchAgent((t) => {
@@ -276,6 +386,15 @@
 			clearWakeTimer();
 			streaming = false;
 			scrollFeed();
+
+			if (shouldAutoRotate) {
+				// rotateSession clears turns + shows the notice + zeros the counter.
+				// Small delay lets Svelte flush the empty-state render before the
+				// retry pushes the first user/agent turn back in — smoother visual.
+				rotateSession(RESET_NOTICE_TEXT);
+				pendingAutoRetry = true;
+				setTimeout(() => send(text), RETRY_DELAY_MS);
+			}
 		}
 	}
 
@@ -318,6 +437,17 @@
 </script>
 
 <div class="flex flex-col overflow-hidden rounded-2xl border border-border bg-bg">
+	{#if resetNotice}
+		<div
+			class="flex items-start gap-2 border-b border-primary/25 bg-primary-soft px-5 py-2 text-xs text-primary-strong"
+			role="status"
+			aria-live="polite"
+			data-testid="reset-notice"
+		>
+			<span class="mt-0.5 h-2 w-2 shrink-0 rounded-full bg-primary" aria-hidden="true"></span>
+			<span class="leading-relaxed">{resetNotice}</span>
+		</div>
+	{/if}
 	<div
 		bind:this={feedEl}
 		class="feed max-h-[65dvh] min-h-[420px] overflow-y-auto px-5 py-6"
