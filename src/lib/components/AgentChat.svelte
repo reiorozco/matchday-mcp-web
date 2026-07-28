@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
+	import MarkdownContent from './MarkdownContent.svelte';
 
 	const AGENT_URL = 'https://matchday-agent.fly.dev';
 	const SESSION_KEY = 'matchday-session';
@@ -364,12 +365,19 @@
 									</div>
 								{:else if turn.text}
 									<div
-										class="rounded-2xl rounded-bl-md border border-border bg-surface px-4 py-3 text-sm leading-relaxed whitespace-pre-wrap text-ink"
+										class="rounded-2xl rounded-bl-md border border-border bg-surface px-4 py-3 text-sm leading-relaxed text-ink {turn.status ===
+										'streaming'
+											? 'whitespace-pre-wrap'
+											: ''}"
 									>
-										{turn.text}{#if turn.status === 'streaming'}<span
+										{#if turn.status === 'streaming'}
+											{turn.text}<span
 												class="ml-0.5 inline-block h-4 w-1.5 translate-y-0.5 animate-pulse bg-primary"
 												aria-hidden="true"
-											></span>{/if}
+											></span>
+										{:else}
+											<MarkdownContent text={turn.text} />
+										{/if}
 									</div>
 								{:else if turn.status === 'streaming'}
 									<div
