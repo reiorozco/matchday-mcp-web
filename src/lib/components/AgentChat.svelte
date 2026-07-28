@@ -1,0 +1,453 @@
+<script lang="ts">
+	import { onMount } from 'svelte';
+
+	const AGENT_URL = 'https://matchday-agent.fly.dev';
+	const SESSION_KEY = 'matchday-session';
+	const WAKE_DELAY_MS = 5000;
+
+	const SAMPLE_PROMPTS = [
+		'¿Cómo llega Real Madrid al clásico?',
+		'¿Cuál liga está más disputada este año?',
+		'Compará Real Madrid vs Barcelona',
+		'¿Quién lidera el Golden Boot en Premier League?'
+	];
+
+	type ToolCall = {
+		id: string;
+		tool: string;
+		input: unknown;
+		ok?: boolean;
+		summary?: string;
+	};
+
+	type Turn = {
+		id: string;
+		role: 'user' | 'agent';
+		text: string;
+		toolCalls: ToolCall[];
+		status: 'streaming' | 'done' | 'error';
+		error?: { code: string; message: string };
+	};
+
+	let sessionId = $state<string>('');
+	let input = $state('');
+	let turns = $state<Turn[]>([]);
+	let streaming = $state(false);
+	let wakingUp = $state(false);
+	let wakeTimer: ReturnType<typeof setTimeout> | null = null;
+	let feedEl: HTMLDivElement | undefined;
+	let composerEl: HTMLTextAreaElement | undefined;
+
+	const lastCompletedTurn = $derived(
+		turns
+			.filter((t) => t.role === 'agent' && (t.status === 'done' || t.status === 'error'))
+			.at(-1)
+	);
+
+	function scrollFeed() {
+		requestAnimationFrame(() => {
+			if (feedEl) feedEl.scrollTop = feedEl.scrollHeight;
+		});
+	}
+
+	function clearWakeTimer() {
+		if (wakeTimer) {
+			clearTimeout(wakeTimer);
+			wakeTimer = null;
+		}
+		wakingUp = false;
+	}
+
+	function formatInput(raw: unknown): string {
+		if (!raw || typeof raw !== 'object') return '';
+		const parts = Object.entries(raw as Record<string, unknown>).map(
+			([k, v]) => `${k}=${JSON.stringify(v)}`
+		);
+		const joined = parts.join(' ');
+		return joined.length > 72 ? joined.slice(0, 69) + '…' : joined;
+	}
+
+	function newConversation() {
+		if (streaming) return;
+		const fresh = crypto.randomUUID();
+		localStorage.setItem(SESSION_KEY, fresh);
+		sessionId = fresh;
+		turns = [];
+		input = '';
+		composerEl?.focus();
+	}
+
+	async function send(prompt: string) {
+		const text = prompt.trim();
+		if (!text || streaming || !sessionId) return;
+
+		const userTurn: Turn = {
+			id: crypto.randomUUID(),
+			role: 'user',
+			text,
+			toolCalls: [],
+			status: 'done'
+		};
+		const agentTurn: Turn = {
+			id: crypto.randomUUID(),
+			role: 'agent',
+			text: '',
+			toolCalls: [],
+			status: 'streaming'
+		};
+		turns = [...turns, userTurn, agentTurn];
+		input = '';
+		streaming = true;
+		scrollFeed();
+
+		wakeTimer = setTimeout(() => {
+			wakingUp = true;
+		}, WAKE_DELAY_MS);
+
+		function patchAgent(mutate: (t: Turn) => void) {
+			turns = turns.map((t) => {
+				if (t.id !== agentTurn.id) return t;
+				const next = { ...t, toolCalls: [...t.toolCalls] };
+				mutate(next);
+				return next;
+			});
+		}
+
+		try {
+			const res = await fetch(`${AGENT_URL}/chat/stream`, {
+				method: 'POST',
+				headers: {
+					'Content-Type': 'application/json',
+					'X-Session-Id': sessionId
+				},
+				body: JSON.stringify({ message: text })
+			});
+
+			if (!res.ok || !res.body) {
+				const detail = await res.text().catch(() => '');
+				const message =
+					res.status === 429
+						? 'Rate limit reached (20 requests per minute). Wait a moment and retry.'
+						: detail || `Request failed (HTTP ${res.status}).`;
+				patchAgent((t) => {
+					t.status = 'error';
+					t.error = { code: `HTTP_${res.status}`, message };
+				});
+				return;
+			}
+
+			const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
+			let buffer = '';
+
+			while (true) {
+				const { value, done } = await reader.read();
+				if (done) break;
+				clearWakeTimer();
+				buffer += value;
+
+				const frames = buffer.split('\n\n');
+				buffer = frames.pop() ?? '';
+
+				for (const frame of frames) {
+					const eventLine = frame.match(/^event: (\w+)/m)?.[1];
+					const dataLine = frame.match(/^data: (.*)$/m)?.[1];
+					if (!eventLine || !dataLine) continue;
+
+					let data: any;
+					try {
+						data = JSON.parse(dataLine);
+					} catch {
+						continue;
+					}
+
+					if (eventLine === 'token') {
+						patchAgent((t) => {
+							t.text += data.text;
+						});
+					} else if (eventLine === 'tool_call') {
+						patchAgent((t) => {
+							t.toolCalls.push({
+								id: data.id,
+								tool: data.tool,
+								input: data.input
+							});
+						});
+					} else if (eventLine === 'tool_result') {
+						patchAgent((t) => {
+							t.toolCalls = t.toolCalls.map((c) =>
+								c.id === data.id ? { ...c, ok: data.ok, summary: data.summary } : c
+							);
+						});
+					} else if (eventLine === 'final') {
+						patchAgent((t) => {
+							t.text = data.message;
+							t.status = 'done';
+						});
+					} else if (eventLine === 'error') {
+						patchAgent((t) => {
+							t.status = 'error';
+							t.error = {
+								code: data.code ?? 'AgentError',
+								message: data.message ?? 'The agent returned an error.'
+							};
+						});
+					}
+					scrollFeed();
+				}
+			}
+
+			// Stream closed without a final event — mark done if still streaming.
+			patchAgent((t) => {
+				if (t.status === 'streaming') t.status = 'done';
+			});
+		} catch (err) {
+			const message =
+				err instanceof Error ? err.message : 'Connection lost. Check your network and retry.';
+			patchAgent((t) => {
+				t.status = 'error';
+				t.error = { code: 'NetworkError', message };
+			});
+		} finally {
+			clearWakeTimer();
+			streaming = false;
+			scrollFeed();
+		}
+	}
+
+	function handleSubmit(e: Event) {
+		e.preventDefault();
+		send(input);
+	}
+
+	function onComposerKeydown(e: KeyboardEvent) {
+		if (e.key === 'Enter' && !e.shiftKey) {
+			e.preventDefault();
+			send(input);
+		}
+	}
+
+	function retryLast() {
+		const lastUser = [...turns].reverse().find((t) => t.role === 'user');
+		if (lastUser) {
+			// Drop the failed agent turn so we don't stack error bubbles.
+			turns = turns.slice(0, -1);
+			send(lastUser.text);
+		}
+	}
+
+	onMount(() => {
+		const stored = localStorage.getItem(SESSION_KEY);
+		if (stored) {
+			sessionId = stored;
+		} else {
+			const fresh = crypto.randomUUID();
+			localStorage.setItem(SESSION_KEY, fresh);
+			sessionId = fresh;
+		}
+		// Warm-ping the Fly machine so cold-start (~20s) is mostly paid before
+		// the user submits. Fire-and-forget — CORS block or network fail is fine.
+		fetch(`${AGENT_URL}/health`).catch(() => {});
+		// Focus composer immediately — power users can start typing on land.
+		composerEl?.focus();
+	});
+</script>
+
+<div class="flex flex-col overflow-hidden rounded-2xl border border-border bg-bg">
+	<div
+		bind:this={feedEl}
+		class="feed max-h-[65dvh] min-h-[420px] overflow-y-auto px-5 py-6"
+	>
+		{#if turns.length === 0}
+			<div class="flex h-full flex-col items-center justify-center gap-6 py-8 text-center">
+				<div class="max-w-md">
+					<h3 class="font-display text-2xl">Talk to the agent.</h3>
+					<p class="mt-2 text-sm leading-relaxed text-muted">
+						It plans, calls MCP tools + Wikipedia RAG, and streams the answer back — in Spanish or
+						English. Try one of these to see it work.
+					</p>
+				</div>
+				<div class="grid w-full max-w-xl gap-2 sm:grid-cols-2">
+					{#each SAMPLE_PROMPTS as p (p)}
+						<button
+							type="button"
+							onclick={() => send(p)}
+							class="group flex items-center justify-between gap-3 rounded-xl border border-border bg-surface px-4 py-3 text-left text-sm leading-snug text-ink transition-colors hover:border-primary/40 hover:bg-primary-soft focus-visible:border-primary/60"
+						>
+							<span>{p}</span>
+							<span
+								class="text-primary-strong opacity-0 transition-opacity group-hover:opacity-100"
+								aria-hidden="true">→</span
+							>
+						</button>
+					{/each}
+				</div>
+			</div>
+		{:else}
+			<ol class="space-y-6">
+				{#each turns as turn (turn.id)}
+					{#if turn.role === 'user'}
+						<li class="flex justify-end">
+							<div
+								class="max-w-[85%] rounded-2xl rounded-br-md bg-primary px-4 py-2.5 text-sm leading-relaxed text-white"
+							>
+								{turn.text}
+							</div>
+						</li>
+					{:else}
+						<li class="flex justify-start">
+							<div class="w-full max-w-[92%] space-y-3">
+								{#if turn.toolCalls.length > 0}
+									<ul class="flex flex-wrap gap-1.5" aria-label="Tool calls">
+										{#each turn.toolCalls as call (call.id)}
+											<li
+												class="inline-flex items-center gap-2 rounded-full border border-primary/25 bg-primary-soft px-2.5 py-1 font-mono text-[11px]"
+												title={call.summary}
+											>
+												<span
+													class="inline-block h-1.5 w-1.5 rounded-full {call.ok === true
+														? 'bg-win'
+														: call.ok === false
+															? 'bg-loss'
+															: 'animate-pulse bg-primary'}"
+													aria-hidden="true"
+												></span>
+												<span class="font-semibold text-primary-strong">{call.tool}</span>
+												{#if call.input && Object.keys(call.input as object).length > 0}
+													<span class="text-muted">{formatInput(call.input)}</span>
+												{/if}
+												<span class="sr-only">
+													{call.ok === true
+														? 'completed'
+														: call.ok === false
+															? 'failed'
+															: 'running'}
+												</span>
+											</li>
+										{/each}
+									</ul>
+								{/if}
+
+								{#if turn.status === 'error' && turn.error}
+									<div
+										class="rounded-xl border border-loss/30 bg-loss/5 px-4 py-3 text-sm text-loss"
+									>
+										<p class="font-semibold">
+											<span class="font-mono text-xs uppercase tracking-wide">{turn.error.code}</span>
+										</p>
+										<p class="mt-1 leading-relaxed">{turn.error.message}</p>
+										<button
+											type="button"
+											onclick={retryLast}
+											disabled={streaming}
+											class="mt-2 rounded-lg border border-loss/40 px-3 py-1 text-xs font-semibold text-loss transition-colors hover:bg-loss/10 disabled:opacity-50"
+										>
+											Retry
+										</button>
+									</div>
+								{:else if turn.text}
+									<div
+										class="rounded-2xl rounded-bl-md border border-border bg-surface px-4 py-3 text-sm leading-relaxed whitespace-pre-wrap text-ink"
+									>
+										{turn.text}{#if turn.status === 'streaming'}<span
+												class="ml-0.5 inline-block h-4 w-1.5 translate-y-0.5 animate-pulse bg-primary"
+												aria-hidden="true"
+											></span>{/if}
+									</div>
+								{:else if turn.status === 'streaming'}
+									<div
+										class="flex items-center gap-2 rounded-2xl rounded-bl-md border border-border bg-surface px-4 py-3 text-sm text-muted"
+									>
+										<span class="flex gap-1" aria-hidden="true">
+											<span class="h-1.5 w-1.5 animate-pulse rounded-full bg-primary"></span>
+											<span
+												class="h-1.5 w-1.5 animate-pulse rounded-full bg-primary [animation-delay:150ms]"
+											></span>
+											<span
+												class="h-1.5 w-1.5 animate-pulse rounded-full bg-primary [animation-delay:300ms]"
+											></span>
+										</span>
+										<span>Thinking…</span>
+									</div>
+								{/if}
+							</div>
+						</li>
+					{/if}
+				{/each}
+
+				{#if wakingUp}
+					<li>
+						<div
+							class="flex items-center gap-2 rounded-xl border border-primary/25 bg-primary-soft px-3 py-2 text-xs text-primary-strong"
+						>
+							<span class="h-2 w-2 animate-pulse rounded-full bg-primary" aria-hidden="true"></span>
+							Waking the agent — first request after idle can take up to 20&nbsp;seconds.
+						</div>
+					</li>
+				{/if}
+			</ol>
+		{/if}
+	</div>
+
+	<div class="sr-only" aria-live="polite" aria-atomic="true">
+		{#if lastCompletedTurn?.status === 'error'}
+			Error: {lastCompletedTurn.error?.message ?? 'Something went wrong.'}
+		{:else if lastCompletedTurn?.status === 'done'}
+			Response ready.
+		{/if}
+	</div>
+
+	<div class="border-t border-border bg-surface p-4">
+		<form onsubmit={handleSubmit} class="flex flex-col gap-2 sm:flex-row sm:items-end">
+			<label class="flex-1">
+				<span class="sr-only">Ask the agent</span>
+				<textarea
+					bind:this={composerEl}
+					bind:value={input}
+					disabled={streaming}
+					onkeydown={onComposerKeydown}
+					placeholder="Ask the agent…"
+					rows="2"
+					class="w-full resize-none rounded-xl border border-border bg-bg px-4 py-2.5 text-sm leading-relaxed text-ink placeholder:text-muted outline-none focus:border-primary disabled:opacity-60"
+				></textarea>
+			</label>
+			<div class="flex items-center justify-between gap-2 sm:justify-end">
+				{#if turns.length > 0}
+					<button
+						type="button"
+						onclick={newConversation}
+						disabled={streaming}
+						class="rounded-xl border border-border px-3 py-2.5 text-xs font-semibold text-muted transition-colors hover:text-ink disabled:opacity-50"
+					>
+						New conversation
+					</button>
+				{/if}
+				<button
+					type="submit"
+					disabled={!input.trim() || streaming || !sessionId}
+					class="rounded-xl bg-primary px-5 py-2.5 text-sm font-semibold text-white transition-transform duration-200 ease-out hover:-translate-y-0.5 active:translate-y-0 disabled:cursor-not-allowed disabled:opacity-50 disabled:hover:translate-y-0"
+				>
+					{streaming ? 'Streaming…' : 'Send'}
+				</button>
+			</div>
+		</form>
+		<p class="mt-2 flex items-center gap-1.5 font-mono text-[11px] text-muted">
+			{#if streaming}
+				<span class="relative inline-flex h-2 w-2" aria-hidden="true">
+					<span
+						class="absolute inline-flex h-full w-full animate-ping rounded-full bg-win opacity-75"
+					></span>
+					<span class="relative inline-flex h-2 w-2 rounded-full bg-win"></span>
+				</span>
+				<span class="font-semibold text-win">LIVE</span>
+				<span>· streaming SSE from</span>
+				<span class="text-primary-strong">matchday-agent</span>
+			{:else}
+				<span>consumes</span>
+				<span class="text-primary-strong">matchday-agent</span>
+				<span>·</span>
+				<span class="text-primary-strong">POST /chat/stream</span>
+				<span>· SSE</span>
+			{/if}
+		</p>
+	</div>
+</div>
