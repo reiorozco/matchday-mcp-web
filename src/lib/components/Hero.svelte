@@ -75,6 +75,11 @@
 					>Try the live demo</a
 				>
 				<a
+					href="/chat"
+					class="inline-flex items-center justify-center rounded-xl border border-night-border px-5 py-3 font-semibold text-night-ink transition-colors hover:bg-white/5"
+					>Ask the agent →</a
+				>
+				<a
 					href="#install"
 					class="inline-flex items-center justify-center rounded-xl border border-night-border px-5 py-3 font-semibold text-night-ink transition-colors hover:bg-white/5"
 					>Install in Claude</a
