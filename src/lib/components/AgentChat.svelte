@@ -1,11 +1,11 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
-	import { env } from '$env/dynamic/public';
+	import { PUBLIC_AGENT_URL } from '$app/env/public';
 	import MarkdownContent from './MarkdownContent.svelte';
 	import Timestamp from './Timestamp.svelte';
 
 	const DEFAULT_AGENT_URL = 'https://matchday-agent.fly.dev';
-	const AGENT_URL = (env.PUBLIC_AGENT_URL || DEFAULT_AGENT_URL).replace(/\/+$/, '');
+	const AGENT_URL = (PUBLIC_AGENT_URL || DEFAULT_AGENT_URL).replace(/\/+$/, '');
 	const SESSION_KEY = 'matchday-session';
 	const WAKE_DELAY_MS = 5000;
 
