@@ -1,5 +1,5 @@
 <script lang="ts">
-	import AgentChat from '$lib/components/AgentChat.svelte';
+	import AgentChat from '#lib/components/AgentChat.svelte';
 
 	const siteUrl = 'https://matchday-mcp-web.vercel.app';
 	const title = 'Ask the agent — matchday-mcp';

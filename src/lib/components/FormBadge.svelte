@@ -1,5 +1,5 @@
 <script lang="ts">
-	import type { Outcome } from '$lib/types';
+	import type { Outcome } from '#lib/types.ts';
 
 	let { form, size = 'sm' }: { form: Outcome[]; size?: 'sm' | 'md' } = $props();
 

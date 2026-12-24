@@ -1,7 +1,7 @@
 <script lang="ts">
 	import LeagueChips from './LeagueChips.svelte';
-	import { resource } from '$lib/resource.svelte';
-	import type { ScorersResponse } from '$lib/types';
+	import { resource } from '#lib/resource.svelte.ts';
+	import type { ScorersResponse } from '#lib/types.ts';
 
 	let code = $state('PL');
 	const res = resource<ScorersResponse>(() => `/api/scorers?competition=${code}`);

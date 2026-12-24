@@ -4,7 +4,7 @@
  * responses the UI needs. Mirrors the logic in the matchday-mcp tools.
  */
 
-import { env } from '$env/dynamic/private';
+import { FOOTBALL_DATA_TOKEN } from '$app/env/private';
 import {
 	FootballData,
 	resolveCompetitionCode,
@@ -15,7 +15,7 @@ import {
 } from './footballdata';
 
 const db = new FootballData({
-	apiKey: env.FOOTBALL_DATA_TOKEN,
+	apiKey: FOOTBALL_DATA_TOKEN,
 	cacheTtlMs: 10 * 60 * 1000 // 10 min — friendlier to the 10 req/min free tier
 });
 
