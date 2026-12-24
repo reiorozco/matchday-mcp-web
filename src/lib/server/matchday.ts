@@ -48,6 +48,45 @@ export function getCurrentSeason(now = new Date()): string {
 
 export class BadRequest extends Error {}
 
+/** Longest team name accepted. Real club names top out well below this. */
+export const MAX_TEAM_NAME_LENGTH = 60;
+/** Longest competition name/code accepted (aliases like "english premier league"). */
+const MAX_COMPETITION_LENGTH = 40;
+const SEASON_PATTERN = /^\d{4}$/;
+const OLDEST_SEASON = 1990;
+
+/**
+ * Validate an optional `season` query param: a four-digit start year, from 1990 up to the
+ * next season. Bounds the cache key space and keeps junk from reaching football-data.org.
+ */
+export function parseSeason(raw: string | null, now = new Date()): string | undefined {
+	if (raw == null || raw === '') return undefined;
+	const latest = Number(getCurrentSeason(now)) + 1;
+	if (!SEASON_PATTERN.test(raw) || Number(raw) < OLDEST_SEASON || Number(raw) > latest) {
+		throw new BadRequest(`"season" must be a four-digit year between ${OLDEST_SEASON} and ${latest}.`);
+	}
+	return raw;
+}
+
+/** Validate a required team-name query param. */
+export function parseTeamName(raw: string | null, param: string): string {
+	const name = raw?.trim();
+	if (!name) throw new BadRequest(`Missing "${param}" query parameter.`);
+	if (name.length > MAX_TEAM_NAME_LENGTH) {
+		throw new BadRequest(`"${param}" must be at most ${MAX_TEAM_NAME_LENGTH} characters.`);
+	}
+	return name;
+}
+
+/** Validate an optional competition query param, defaulting to the Premier League. */
+export function parseCompetition(raw: string | null): string {
+	const competition = raw?.trim() || 'PL';
+	if (competition.length > MAX_COMPETITION_LENGTH) {
+		throw new BadRequest(`"competition" must be at most ${MAX_COMPETITION_LENGTH} characters.`);
+	}
+	return competition;
+}
+
 function leagueOrThrow(competition: string): string {
 	const code = resolveCompetitionCode(competition);
 	if (!code) throw new BadRequest(`Unknown competition "${competition}".`);

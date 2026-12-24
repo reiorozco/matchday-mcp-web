@@ -35,6 +35,7 @@
 	>
 		<input
 			bind:value={a}
+			maxlength="60"
 			aria-label="First club"
 			placeholder="First club"
 			class="rounded-xl border border-border bg-bg px-4 py-2.5 text-sm outline-none focus:border-primary"
@@ -42,6 +43,7 @@
 		<span class="hidden place-items-center px-1 font-display text-muted sm:grid">vs</span>
 		<input
 			bind:value={b}
+			maxlength="60"
 			aria-label="Second club"
 			placeholder="Second club"
 			class="rounded-xl border border-border bg-bg px-4 py-2.5 text-sm outline-none focus:border-primary"
