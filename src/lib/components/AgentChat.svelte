@@ -1,11 +1,25 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
+	import { env } from '$env/dynamic/public';
 	import MarkdownContent from './MarkdownContent.svelte';
 	import Timestamp from './Timestamp.svelte';
 
-	const AGENT_URL = 'https://matchday-agent.fly.dev';
+	const DEFAULT_AGENT_URL = 'https://matchday-agent.fly.dev';
+	const AGENT_URL = (env.PUBLIC_AGENT_URL || DEFAULT_AGENT_URL).replace(/\/+$/, '');
 	const SESSION_KEY = 'matchday-session';
 	const WAKE_DELAY_MS = 5000;
+
+	// Availability. The Fly machine scales to zero, so a cold start legitimately takes ~20 s;
+	// a broken deploy, though, hangs ~45 s before a 503. Each health probe gives up after
+	// HEALTH_TIMEOUT_MS, and the check keeps probing for at most HEALTH_BUDGET_MS (enough for
+	// a cold start) before declaring the agent unavailable.
+	const HEALTH_TIMEOUT_MS = 5000;
+	const HEALTH_BUDGET_MS = 20000;
+	const HEALTH_RETRY_GAP_MS = 1000;
+	// Time allowed for /chat/stream to answer with headers once the agent looked healthy.
+	const RESPONSE_TIMEOUT_MS = 30000;
+	const UNAVAILABLE_MESSAGE =
+		'The assistant is temporarily unavailable. Please try again in a few minutes.';
 
 	// Defensive session-rotation config. Backend fix at matchday-agent@9f379de
 	// (Fly image v8) auto-repairs orphan tool_calls, so this path should be cold.
@@ -53,6 +67,10 @@
 	let turns = $state<Turn[]>([]);
 	let streaming = $state(false);
 	let wakingUp = $state(false);
+	type AgentStatus = 'checking' | 'online' | 'offline';
+	let agentStatus = $state<AgentStatus>('checking');
+	let healthCheck: Promise<boolean> | null = null;
+	let recheckRunning = $state(false);
 	let wakeTimer: ReturnType<typeof setTimeout> | null = null;
 	let feedEl: HTMLDivElement | undefined;
 	let composerEl: HTMLTextAreaElement | undefined;
@@ -73,6 +91,54 @@
 	// Non-reactive signal: the finally block sets this before firing the auto-
 	// retry so the retried send() knows NOT to clear the notice it just set.
 	let pendingAutoRetry = false;
+
+	const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+	async function probeHealth(): Promise<boolean> {
+		try {
+			const res = await fetch(`${AGENT_URL}/health`, {
+				cache: 'no-store',
+				signal: AbortSignal.timeout(HEALTH_TIMEOUT_MS)
+			});
+			return res.ok;
+		} catch {
+			return false; // timeout, network failure or CORS rejection
+		}
+	}
+
+	/**
+	 * Probe /health until it answers or `budgetMs` runs out (one probe when 0). Concurrent
+	 * callers share the in-flight check. Resolves to whether the agent is reachable.
+	 */
+	function checkAgent(budgetMs = HEALTH_BUDGET_MS): Promise<boolean> {
+		if (healthCheck) return healthCheck;
+		agentStatus = 'checking';
+		healthCheck = (async () => {
+			const deadline = Date.now() + budgetMs;
+			while (true) {
+				if (await probeHealth()) {
+					agentStatus = 'online';
+					return true;
+				}
+				if (Date.now() + HEALTH_RETRY_GAP_MS >= deadline) break;
+				await sleep(HEALTH_RETRY_GAP_MS);
+			}
+			agentStatus = 'offline';
+			return false;
+		})().finally(() => {
+			healthCheck = null;
+		});
+		return healthCheck;
+	}
+
+	async function recheckAgent() {
+		recheckRunning = true;
+		try {
+			await checkAgent();
+		} finally {
+			recheckRunning = false;
+		}
+	}
 
 	function isInvalidChatHistory(code: string, message: string): boolean {
 		// LangChain surfaces orphan-tool_calls failures under a few shapes depending
@@ -245,15 +311,47 @@
 			});
 		}
 
+		function markUnavailable() {
+			agentStatus = 'offline';
+			patchAgent((t) => {
+				t.status = 'error';
+				t.error = { code: 'AgentUnavailable', message: UNAVAILABLE_MESSAGE };
+			});
+		}
+
+		// Response deadline: aborts only while waiting for headers; cleared once they arrive
+		// so a long, healthy stream is never cut off.
+		const controller = new AbortController();
+		let responseTimer: ReturnType<typeof setTimeout> | null = null;
+
 		try {
+			// Known (or suspected) down: re-check before streaming. Already offline means the
+			// user is explicitly retrying, so one quick probe; otherwise allow a cold start.
+			if (agentStatus !== 'online') {
+				const reachable = await checkAgent(agentStatus === 'offline' ? 0 : HEALTH_BUDGET_MS);
+				if (!reachable) {
+					markUnavailable();
+					return;
+				}
+			}
+
+			responseTimer = setTimeout(() => controller.abort(), RESPONSE_TIMEOUT_MS);
 			const res = await fetch(`${AGENT_URL}/chat/stream`, {
 				method: 'POST',
 				headers: {
 					'Content-Type': 'application/json',
 					'X-Session-Id': sessionId
 				},
-				body: JSON.stringify({ message: text })
+				body: JSON.stringify({ message: text }),
+				signal: controller.signal
 			});
+			clearTimeout(responseTimer);
+			responseTimer = null;
+
+			if (res.status === 502 || res.status === 503 || res.status === 504) {
+				markUnavailable();
+				return;
+			}
 
 			if (!res.ok || !res.body) {
 				const detail = await res.text().catch(() => '');
@@ -376,6 +474,10 @@
 			// the chat-history counter so a fresh problem doesn't consume the
 			// budget for the defensive rotation.
 			invalidHistoryCount = 0;
+			if (controller.signal.aborted) {
+				markUnavailable();
+				return;
+			}
 			const message =
 				err instanceof Error ? err.message : 'Connection lost. Check your network and retry.';
 			patchAgent((t) => {
@@ -383,6 +485,7 @@
 				t.error = { code: 'NetworkError', message };
 			});
 		} finally {
+			if (responseTimer) clearTimeout(responseTimer);
 			clearWakeTimer();
 			streaming = false;
 			scrollFeed();
@@ -428,15 +531,39 @@
 			localStorage.setItem(SESSION_KEY, fresh);
 			sessionId = fresh;
 		}
-		// Warm-ping the Fly machine so cold-start (~20s) is mostly paid before
-		// the user submits. Fire-and-forget — CORS block or network fail is fine.
-		fetch(`${AGENT_URL}/health`).catch(() => {});
+		// Health check doubles as the warm-ping: it wakes the Fly machine so the
+		// cold start (~20s) is mostly paid before the user submits, and tells us
+		// early when the agent is down.
+		void checkAgent();
 		// Focus composer immediately — power users can start typing on land.
 		composerEl?.focus();
 	});
 </script>
 
 <div class="flex flex-col overflow-hidden rounded-2xl border border-border bg-bg">
+	{#if (agentStatus === 'offline' || recheckRunning) && !streaming}
+		<div
+			class="flex flex-wrap items-center gap-x-3 gap-y-2 border-b border-loss/30 bg-loss/5 px-5 py-3 text-sm text-loss"
+			role="status"
+			aria-live="polite"
+			data-testid="agent-unavailable"
+		>
+			<span class="h-2 w-2 shrink-0 rounded-full bg-loss" aria-hidden="true"></span>
+			<span class="min-w-0 flex-1 leading-relaxed">
+				{UNAVAILABLE_MESSAGE} The
+				<a href="/" class="font-semibold underline underline-offset-2">live dashboard</a> still
+				works.
+			</span>
+			<button
+				type="button"
+				onclick={recheckAgent}
+				disabled={recheckRunning}
+				class="rounded-lg border border-loss/40 px-3 py-1 text-xs font-semibold transition-colors hover:bg-loss/10 disabled:opacity-60"
+			>
+				{recheckRunning ? 'Checking…' : 'Check again'}
+			</button>
+		</div>
+	{/if}
 	{#if resetNotice}
 		<div
 			class="flex items-start gap-2 border-b border-primary/25 bg-primary-soft px-5 py-2 text-xs text-primary-strong"
