@@ -13,6 +13,7 @@
 
 const DEFAULT_BASE_URL = "https://api.football-data.org/v4";
 const DEFAULT_CACHE_TTL_MS = 5 * 60 * 1000; // 5 min — football data changes slowly
+const DEFAULT_MAX_CACHE_ENTRIES = 200; // bounds memory: cache keys include caller-supplied params
 
 /** Free-tier competitions, mapped to their human aliases. Key = football-data.org code. */
 export const COMPETITIONS: Record<string, string[]> = {
@@ -91,6 +92,8 @@ export interface FootballDataOptions {
   apiKey?: string;
   baseUrl?: string;
   cacheTtlMs?: number;
+  /** Max cached responses; the least recently used entry is evicted beyond this. */
+  maxCacheEntries?: number;
   /** Injectable for tests. Defaults to global fetch. */
   fetchImpl?: typeof fetch;
   /** Retries on HTTP 429 before giving up. */
@@ -129,18 +132,21 @@ export class FootballData {
   private readonly apiKey: string;
   private readonly baseUrl: string;
   private readonly cacheTtlMs: number;
+  private readonly maxCacheEntries: number;
   private readonly fetchImpl: typeof fetch;
   private readonly maxRetries: number;
   private readonly retryDelayMs: number;
   private readonly cache = new Map<string, { expires: number; data: unknown }>();
   private readonly teamIndex = new Map<string, Team>();
   private readonly teamCompCode = new Map<number, string>();
-  private readonly scannedCodes = new Set<string>();
+  /** One scan per competition: in-flight or settled. Concurrent lookups share it. */
+  private readonly scans = new Map<string, Promise<void>>();
 
   constructor(options: FootballDataOptions = {}) {
     this.apiKey = options.apiKey ?? "";
     this.baseUrl = options.baseUrl ?? DEFAULT_BASE_URL;
     this.cacheTtlMs = options.cacheTtlMs ?? DEFAULT_CACHE_TTL_MS;
+    this.maxCacheEntries = Math.max(1, options.maxCacheEntries ?? DEFAULT_MAX_CACHE_ENTRIES);
     this.fetchImpl = options.fetchImpl ?? fetch;
     this.maxRetries = options.maxRetries ?? 2;
     this.retryDelayMs = options.retryDelayMs ?? 1500;
@@ -157,8 +163,12 @@ export class FootballData {
     const url = `${this.baseUrl}${path}${query ? `?${query}` : ""}`;
 
     const cached = this.cache.get(url);
-    if (cached && cached.expires > Date.now()) {
-      return cached.data as T;
+    if (cached) {
+      this.cache.delete(url);
+      if (cached.expires > Date.now()) {
+        this.cache.set(url, cached); // re-insert: Map order doubles as LRU order
+        return cached.data as T;
+      }
     }
 
     let lastError: unknown;
@@ -201,13 +211,23 @@ export class FootballData {
       }
 
       const data = (await res.json()) as T;
-      this.cache.set(url, { expires: Date.now() + this.cacheTtlMs, data });
+      this.remember(url, data);
       return data;
     }
 
     throw new FootballDataError(
       `Failed to reach football-data.org: ${(lastError as Error)?.message ?? "unknown error"}`,
     );
+  }
+
+  private remember(url: string, data: unknown): void {
+    this.cache.delete(url);
+    this.cache.set(url, { expires: Date.now() + this.cacheTtlMs, data });
+    while (this.cache.size > this.maxCacheEntries) {
+      const oldest = this.cache.keys().next().value;
+      if (oldest === undefined) break;
+      this.cache.delete(oldest);
+    }
   }
 
   async standings(code: string, season?: string): Promise<TableRow[]> {
@@ -234,6 +254,34 @@ export class FootballData {
   private async competitionTeams(code: string): Promise<Team[]> {
     const data = await this.get<{ teams: Team[] }>(`/competitions/${code}/teams`);
     return data.teams ?? [];
+  }
+
+  /**
+   * Index one competition's teams, at most once per client. A permanent failure (403) stays
+   * cached so it is never retried; a transient one (429, network) is forgotten so a later
+   * lookup can retry it.
+   */
+  private scanCompetition(code: string): Promise<void> {
+    let scan = this.scans.get(code);
+    if (!scan) {
+      scan = this.competitionTeams(code).then(
+        (teams) => {
+          for (const t of teams) {
+            if (!this.teamCompCode.has(t.id)) this.teamCompCode.set(t.id, code);
+            for (const key of [t.name, t.shortName, t.tla].filter(Boolean) as string[]) {
+              const k = key.toLowerCase();
+              if (!this.teamIndex.has(k)) this.teamIndex.set(k, t);
+            }
+          }
+        },
+        (err: unknown) => {
+          if (!(err instanceof FootballDataError && err.status === 403)) this.scans.delete(code);
+          throw err;
+        },
+      );
+      this.scans.set(code, scan);
+    }
+    return scan;
   }
 
   /**
@@ -267,20 +315,13 @@ export class FootballData {
     if (match) return match;
 
     for (const code of TEAM_INDEX_CODES) {
-      if (this.scannedCodes.has(code)) continue;
-      this.scannedCodes.add(code);
-      let teams: Team[];
       try {
-        teams = await this.competitionTeams(code);
-      } catch {
-        continue; // skip competitions that error (e.g. transient 403/429)
-      }
-      for (const t of teams) {
-        if (!this.teamCompCode.has(t.id)) this.teamCompCode.set(t.id, code);
-        for (const key of [t.name, t.shortName, t.tla].filter(Boolean) as string[]) {
-          const k = key.toLowerCase();
-          if (!this.teamIndex.has(k)) this.teamIndex.set(k, t);
-        }
+        await this.scanCompetition(code);
+      } catch (err) {
+        // Out of quota: stop sweeping instead of burning the rest of the minute's budget,
+        // and surface the 429 rather than a misleading "no team found".
+        if (err instanceof FootballDataError && err.status === 429) throw err;
+        continue; // skip competitions that error (e.g. 403 restricted, network blip)
       }
       match = tryMatch();
       if (match) return match;

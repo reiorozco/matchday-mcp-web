@@ -15,7 +15,9 @@ const ALLOWED_ATTR = ['href', 'title'];
 
 // Force safe link behavior for every anchor DOMPurify approves. Hooks are
 // global to the DOMPurify instance; register once at module load.
-if (typeof window !== 'undefined') {
+// Without a DOM (SSR), DOMPurify is an inert stub: isSupported is false and
+// sanitize/addHook don't exist.
+if (DOMPurify.isSupported) {
 	DOMPurify.addHook('afterSanitizeAttributes', (node) => {
 		if (node.tagName === 'A') {
 			node.setAttribute('target', '_blank');
@@ -24,13 +26,27 @@ if (typeof window !== 'undefined') {
 	});
 }
 
+const HTML_ESCAPES: Record<string, string> = {
+	'&': '&amp;',
+	'<': '&lt;',
+	'>': '&gt;',
+	'"': '&quot;',
+	"'": '&#39;'
+};
+
+function escapeHtml(text: string): string {
+	return text.replace(/[&<>"']/g, (c) => HTML_ESCAPES[c]!);
+}
+
 /**
- * Parse markdown → sanitize with a strict allowlist. Client-only:
- * DOMPurify needs `window`. Callers must guard SSR — in this codebase
- * chat turns only exist post-mount, so the SSR path never hits this.
+ * Parse markdown → sanitize with a strict allowlist. Sanitizing needs a DOM,
+ * so without one (SSR) this fails closed: it returns the text HTML-escaped,
+ * never unsanitized markup. Chat turns only exist post-mount today, so the
+ * fallback is a guard, not a rendering path.
  */
 export function renderMarkdown(text: string): string {
 	if (!text) return '';
+	if (!DOMPurify.isSupported) return escapeHtml(text);
 	const rawHtml = marked.parse(text, { async: false }) as string;
 	return DOMPurify.sanitize(rawHtml, {
 		ALLOWED_TAGS,

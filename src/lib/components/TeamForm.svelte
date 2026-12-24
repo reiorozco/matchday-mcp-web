@@ -30,6 +30,7 @@
 	>
 		<input
 			bind:value={query}
+			maxlength="60"
 			type="text"
 			placeholder="Search a club… e.g. Real Madrid"
 			aria-label="Club name"
