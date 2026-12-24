@@ -1,7 +1,7 @@
 <script lang="ts">
 	import Crest from './Crest.svelte';
-	import { matchDate, matchDateTime } from '$lib/api';
-	import type { Match } from '$lib/types';
+	import { matchDate, matchDateTime } from '#lib/api.ts';
+	import type { Match } from '#lib/types.ts';
 
 	let { matches }: { matches: Match[] } = $props();
 

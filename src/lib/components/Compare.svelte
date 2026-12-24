@@ -2,8 +2,8 @@
 	import Crest from './Crest.svelte';
 	import FormBadge from './FormBadge.svelte';
 	import MatchList from './MatchList.svelte';
-	import { resource } from '$lib/resource.svelte';
-	import type { CompareResponse, CompareSide } from '$lib/types';
+	import { resource } from '#lib/resource.svelte.ts';
+	import type { CompareResponse, CompareSide } from '#lib/types.ts';
 
 	let a = $state('Arsenal');
 	let b = $state('Barcelona');

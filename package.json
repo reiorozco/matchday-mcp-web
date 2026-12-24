@@ -25,5 +25,9 @@
 	"dependencies": {
 		"dompurify": "^3.5.2",
 		"marked": "^18.4.2"
+	},
+	"imports": {
+		"#lib": "./src/lib/index.js",
+		"#lib/*": "./src/lib/*"
 	}
 }

@@ -1,7 +1,7 @@
 <script lang="ts">
-	import Hero from '$lib/components/Hero.svelte';
-	import Dashboard from '$lib/components/Dashboard.svelte';
-	import InstallBlock from '$lib/components/InstallBlock.svelte';
+	import Hero from '#lib/components/Hero.svelte';
+	import Dashboard from '#lib/components/Dashboard.svelte';
+	import InstallBlock from '#lib/components/InstallBlock.svelte';
 
 	const repoUrl = 'https://github.com/reiorozco/matchday-mcp';
 	const npmUrl = 'https://www.npmjs.com/package/matchday-mcp';

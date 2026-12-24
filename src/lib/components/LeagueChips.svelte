@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { LEAGUES } from '$lib/types';
+	import { LEAGUES } from '#lib/types.ts';
 
 	let { value = $bindable() }: { value: string } = $props();
 </script>

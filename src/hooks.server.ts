@@ -1,6 +1,7 @@
-import { json, type Handle } from '@sveltejs/kit';
-import { building } from '$app/environment';
-import { createRateLimiter } from '$lib/server/rate-limit';
+import { json } from '@sveltejs/kit';
+import type { Handle } from '@sveltejs/kit/hooks';
+import { building } from '$app/env';
+import { createRateLimiter } from '#lib/server/rate-limit.ts';
 
 /**
  * Per-IP limit on the football-data proxy endpoints. Generous for a person clicking through

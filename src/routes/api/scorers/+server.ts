@@ -1,7 +1,7 @@
 import { json } from '@sveltejs/kit';
 import type { RequestHandler } from './$types';
-import { getScorers, parseCompetition, parseSeason } from '$lib/server/matchday';
-import { fail } from '$lib/server/respond';
+import { getScorers, parseCompetition, parseSeason } from '#lib/server/matchday.ts';
+import { fail } from '#lib/server/respond.ts';
 
 export const GET: RequestHandler = async ({ url }) => {
 	try {

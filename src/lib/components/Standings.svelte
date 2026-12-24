@@ -2,8 +2,8 @@
 	import LeagueChips from './LeagueChips.svelte';
 	import Crest from './Crest.svelte';
 	import FormBadge from './FormBadge.svelte';
-	import { resource } from '$lib/resource.svelte';
-	import type { StandingsResponse, Outcome } from '$lib/types';
+	import { resource } from '#lib/resource.svelte.ts';
+	import type { StandingsResponse, Outcome } from '#lib/types.ts';
 
 	let code = $state('PL');
 	const res = resource<StandingsResponse>(() => `/api/standings?competition=${code}`);
